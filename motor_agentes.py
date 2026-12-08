@@ -107,6 +107,23 @@ def conectar_sql(dialecto: Dialecto, database_override: Optional[str] = None):
     return mysql.connector.connect(**cfg)
 
 
+def extraer_bd_objetivo(sql: str, dialecto: Dialecto) -> Optional[str]:
+    """Detecta si el script especifica una base de datos con USE o CREATE DATABASE en MySQL."""
+    limpio = limpiar_comentarios_y_literales(sql, conservar_etiquetas_dolar=True)
+    if dialecto == "mysql":
+        m_use = re.search(r"\bUSE\s+`?([a-zA-Z0-9_]+)`?\s*(?:;|$)", limpio, re.I | re.M)
+        if m_use:
+            return m_use.group(1)
+        m_db = re.search(
+            r"\bCREATE\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([a-zA-Z0-9_]+)`?\s*(?:;|$)",
+            limpio,
+            re.I | re.M,
+        )
+        if m_db:
+            return m_db.group(1)
+    return None
+
+
 def limpiar_bloques_codigo(texto: str) -> str:
     match = re.search(r"```(?:\w+)?\s*(.*?)```", texto, re.I | re.S)
     return match.group(1).strip() if match else texto.strip()
@@ -271,6 +288,10 @@ def es_dml_datos(stmt: str) -> bool:
     return bool(re.match(r"^\s*(?:INSERT|UPDATE|DELETE)\b", stmt, re.I))
 
 
+def es_sentencia_bd_mysql(stmt: str) -> bool:
+    return bool(re.match(r"^\s*(?:CREATE\s+(?:DATABASE|SCHEMA)|DROP\s+(?:DATABASE|SCHEMA)|USE)\b", stmt, re.I))
+
+
 def analizar_dependencias_tablas(sql: str, dialecto: Dialecto) -> Dict[str, Any]:
     """Identifica tablas independientes vs dependientes y su orden topológico por FK."""
     tablas: set[str] = set()
@@ -398,20 +419,27 @@ def detectar_dialecto(sql: str) -> Tuple[Dialecto, Dict[str, Any]]:
     }
 
 
-def limpiar_base_relacional(dialecto: Dialecto) -> None:
-    conn = conectar_sql(dialecto)
-    try:
-        conn.autocommit = True
-        cur = conn.cursor()
-        if dialecto == "postgres":
+def limpiar_base_relacional(dialecto: Dialecto, bd_activa: Optional[str] = None) -> None:
+    if dialecto == "postgres":
+        conn = conectar_sql("postgres", database_override=bd_activa)
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
             cur.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
-        else:
-            bd = SQL_CONFIG["mysql"]["database"]
+            cur.close()
+        finally:
+            conn.close()
+    else:
+        bd = bd_activa or SQL_CONFIG["mysql"]["database"]
+        conn = conectar_sql("mysql", database_override="mysql")
+        try:
+            conn.autocommit = True
+            cur = conn.cursor()
             cur.execute(f"DROP DATABASE IF EXISTS `{bd}`;")
             cur.execute(f"CREATE DATABASE `{bd}`;")
-        cur.close()
-    finally:
-        conn.close()
+            cur.close()
+        finally:
+            conn.close()
 
 
 def validar_en_docker(sql: str, dialecto: Dialecto) -> Tuple[bool, Optional[str]]:
@@ -437,13 +465,15 @@ def validar_en_docker(sql: str, dialecto: Dialecto) -> Tuple[bool, Optional[str]
     else:
         conn = None
         try:
-            conn = conectar_sql("mysql")
+            conn = conectar_sql("mysql", database_override="mysql")
             conn.autocommit = False
             cur = conn.cursor()
             cur.execute("DROP DATABASE IF EXISTS validacion_tmp;")
             cur.execute("CREATE DATABASE validacion_tmp;")
             cur.execute("USE validacion_tmp;")
             for stmt in sentencias:
+                if es_sentencia_bd_mysql(stmt):
+                    continue
                 cur.execute(stmt)
                 if cur.with_rows:
                     cur.fetchall()
@@ -470,7 +500,6 @@ def agente_corregir_sql(
     log: LogFn,
     max_reintentos: int = 3,
 ) -> str:
-    # Limpia comentarios antes de validar
     sql_limpio = limpiar_comentarios_y_literales(sql_original, conservar_etiquetas_dolar=True).strip()
     base_trabajo = sql_limpio if sql_limpio else sql_original.strip()
 
@@ -524,17 +553,26 @@ Script SQL:
 # ==============================================================================
 # FASE 2: MATERIALIZAR DDL/PROCEDIMIENTOS E INSPECCIONAR ESQUEMA
 # ==============================================================================
-def materializar_esquema(sql_corregido: str, dialecto: Dialecto, log: LogFn) -> List[str]:
-    limpiar_base_relacional(dialecto)
+def materializar_esquema(
+    sql_corregido: str,
+    dialecto: Dialecto,
+    log: LogFn,
+) -> Tuple[List[str], Optional[str]]:
+    bd_script = extraer_bd_objetivo(sql_corregido, dialecto)
+    bd_activa: Optional[str] = bd_script if dialecto == "mysql" and bd_script else None
+
+    limpiar_base_relacional(dialecto, bd_activa=bd_activa)
     sentencias = dividir_sentencias_sql(sql_corregido, dialecto)
     consultas_usuario: List[str] = []
 
-    conn = conectar_sql(dialecto)
+    conn = conectar_sql(dialecto, database_override=bd_activa)
     try:
         conn.autocommit = False
         cur = conn.cursor()
         aplicadas = 0
         for stmt in sentencias:
+            if dialecto == "mysql" and es_sentencia_bd_mysql(stmt):
+                continue
             if es_consulta_o_llamada(stmt):
                 consultas_usuario.append(stmt)
                 continue
@@ -544,19 +582,26 @@ def materializar_esquema(sql_corregido: str, dialecto: Dialecto, log: LogFn) -> 
             aplicadas += 1
         conn.commit()
         cur.close()
-        log(f"[Fase 2] Materializadas {aplicadas} sentencias DDL/procedimientos en {dialecto.upper()}.", 32)
+        destino = bd_activa or SQL_CONFIG[dialecto].get("database") or SQL_CONFIG[dialecto].get("dbname")
+        log(f"[Fase 2] Materializadas {aplicadas} sentencias DDL/procedimientos en {dialecto.upper()} ({destino}).", 32)
     except Exception as e:
         conn.rollback()
         raise RuntimeError(f"Error al materializar DDL (ROLLBACK aplicado): {e}")
     finally:
         conn.close()
 
-    return consultas_usuario
+    return consultas_usuario, bd_activa
 
 
-def inspeccionar_esquema(dialecto: Dialecto, sql_corregido: str, log: LogFn) -> Dict[str, Any]:
-    conn = conectar_sql(dialecto)
+def inspeccionar_esquema(
+    dialecto: Dialecto,
+    sql_corregido: str,
+    log: LogFn,
+    bd_activa: Optional[str] = None,
+) -> Dict[str, Any]:
+    conn = conectar_sql(dialecto, database_override=bd_activa)
     esquema: Dict[str, Any] = {
+        "base_datos": bd_activa or SQL_CONFIG[dialecto].get("database") or SQL_CONFIG[dialecto].get("dbname"),
         "tablas": {},
         "relaciones": [],
         "procedimientos": [],
@@ -611,7 +656,7 @@ def inspeccionar_esquema(dialecto: Dialecto, sql_corregido: str, log: LogFn) -> 
             for nom, tipo in cur.fetchall():
                 esquema["procedimientos"].append({"nombre": nom, "tipo": tipo})
         else:
-            bd = SQL_CONFIG["mysql"]["database"]
+            bd = bd_activa or SQL_CONFIG["mysql"]["database"]
             cur.execute("""
                 SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY
                 FROM information_schema.COLUMNS
@@ -649,7 +694,7 @@ def inspeccionar_esquema(dialecto: Dialecto, sql_corregido: str, log: LogFn) -> 
         conn.close()
 
     log(
-        f"[Fase 2] Esquema inspeccionado: {len(esquema['tablas'])} tablas, "
+        f"[Fase 2] Esquema inspeccionado ({esquema['base_datos']}): {len(esquema['tablas'])} tablas, "
         f"{len(esquema['relaciones'])} FKs, {len(esquema['procedimientos'])} procedimientos.",
         40,
     )
@@ -659,9 +704,13 @@ def inspeccionar_esquema(dialecto: Dialecto, sql_corregido: str, log: LogFn) -> 
 # ==============================================================================
 # FASE 3: POBLADO SINTÉTICO CON INTEGRIDAD REFERENCIAL Y ROLLBACK
 # ==============================================================================
-def contar_filas_por_tabla(dialecto: Dialecto, tablas: List[str]) -> Dict[str, int]:
+def contar_filas_por_tabla(
+    dialecto: Dialecto,
+    tablas: List[str],
+    bd_activa: Optional[str] = None,
+) -> Dict[str, int]:
     conteos: Dict[str, int] = {}
-    conn = conectar_sql(dialecto)
+    conn = conectar_sql(dialecto, database_override=bd_activa)
     try:
         cur = conn.cursor()
         for tabla in tablas:
@@ -684,6 +733,7 @@ def agente_poblar_sql(
     registros_por_tabla: int,
     log: LogFn,
     max_reintentos: int = 4,
+    bd_activa: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     ultimo_error = ""
     orden = esquema.get("dependencias_tablas", {}).get("orden_insercion") or list(esquema["tablas"].keys())
@@ -711,7 +761,7 @@ Metadatos del esquema:
         texto_resp = llamar_gemini_seguro(client, prompt, log=log)
         sql_inserts = limpiar_bloques_codigo(texto_resp)
 
-        conn = conectar_sql(dialecto)
+        conn = conectar_sql(dialecto, database_override=bd_activa)
         try:
             conn.autocommit = False
             cur = conn.cursor()
@@ -724,6 +774,8 @@ Metadatos del esquema:
                     cur.execute("SET FOREIGN_KEY_CHECKS = 1;")
 
             for stmt in dividir_sentencias_sql(sql_inserts, dialecto):
+                if dialecto == "mysql" and es_sentencia_bd_mysql(stmt):
+                    continue
                 cur.execute(stmt)
             conn.commit()
             cur.close()
@@ -737,7 +789,7 @@ Metadatos del esquema:
         finally:
             conn.close()
 
-        conteos = contar_filas_por_tabla(dialecto, list(esquema["tablas"].keys()))
+        conteos = contar_filas_por_tabla(dialecto, list(esquema["tablas"].keys()), bd_activa=bd_activa)
         descuadres = {t: c for t, c in conteos.items() if c != registros_por_tabla}
         if not descuadres:
             log(
@@ -755,11 +807,12 @@ Metadatos del esquema:
             raise RuntimeError(f"No se logró el conteo exacto de {registros_por_tabla} filas/tabla: {conteos}")
 
     datos: Dict[str, List[Dict[str, Any]]] = {}
-    conn = conectar_sql(dialecto)
+    conn = conectar_sql(dialecto, database_override=bd_activa)
     try:
         cur = conn.cursor()
         for tabla in esquema["tablas"]:
-            cur.execute(f"SELECT * FROM {tabla};")
+            q_tabla = f'"{tabla}"' if dialecto == "postgres" else f"`{tabla}`"
+            cur.execute(f"SELECT * FROM {q_tabla};")
             cols = [d[0] for d in cur.description]
             filas = [dict(zip(cols, fila)) for fila in cur.fetchall()]
             datos[tabla] = json.loads(serializar_json_seguro(filas))
@@ -768,16 +821,21 @@ Metadatos del esquema:
         conn.close()
     return datos
 
+
 def ejecutar_consultas_sql(
     consultas: List[str],
     esquema: Dict[str, Any],
     dialecto: Dialecto,
     log: LogFn,
+    bd_activa: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     if not consultas:
-        consultas = [f"SELECT * FROM {t} LIMIT 5" for t in esquema["tablas"]]
+        consultas = [
+            f'SELECT * FROM "{t}" LIMIT 5' if dialecto == "postgres" else f"SELECT * FROM `{t}` LIMIT 5"
+            for t in esquema["tablas"]
+        ]
     resultados: List[Dict[str, Any]] = []
-    conn = conectar_sql(dialecto)
+    conn = conectar_sql(dialecto, database_override=bd_activa)
     try:
         cur = conn.cursor()
         for q in consultas:
@@ -1069,11 +1127,15 @@ def ejecutar_pipeline_completo(
     )
     sql_corregido = agente_corregir_sql(client, sql_original, dialecto, log)
 
-    consultas_usuario = materializar_esquema(sql_corregido, dialecto, log)
-    esquema = inspeccionar_esquema(dialecto, sql_corregido, log)
+    consultas_usuario, bd_activa = materializar_esquema(sql_corregido, dialecto, log)
+    esquema = inspeccionar_esquema(dialecto, sql_corregido, log, bd_activa=bd_activa)
 
-    datos_sql = agente_poblar_sql(client, esquema, sql_corregido, dialecto, registros_por_tabla, log)
-    resultados_sql = ejecutar_consultas_sql(consultas_usuario, esquema, dialecto, log)
+    datos_sql = agente_poblar_sql(
+        client, esquema, sql_corregido, dialecto, registros_por_tabla, log, bd_activa=bd_activa
+    )
+    resultados_sql = ejecutar_consultas_sql(
+        consultas_usuario, esquema, dialecto, log, bd_activa=bd_activa
+    )
     consultas_efectivas = [r["consulta"] for r in resultados_sql]
 
     res_mongo = agente_migrar_mongodb(client, esquema, datos_sql, consultas_efectivas, log)

@@ -24,3 +24,17 @@ Aplicación de escritorio en **Tkinter** que orquesta un flujo multi-agente sobr
    ```bash
    git clone <URL_DE_TU_REPOSITORIO>
    cd <CARPETA_DEL_PROYECTO>
+
+python -m venv .venv
+# Windows (PowerShell):
+.venv\Scripts\Activate.ps1
+# Linux / macOS:
+source .venv/bin/activate
+
+pip install -r requirements.txt
+
+cp .env.example .env
+
+docker compose up -d
+
+python app_gui.py
